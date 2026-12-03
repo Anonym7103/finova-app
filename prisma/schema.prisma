@@ -1,0 +1,440 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================================
+// ENUMS (Typage strict au niveau de la base de données)
+// ============================================================================
+
+enum AccountType {
+  CHECKING   // Compte courant
+  LIVRET_A   // Livret A (règle des quinzaines & plafond réglementé)
+  SAVINGS    // Compte épargne classique / personnalisé
+  CASH       // Espèces
+  CUSTOM     // Compte personnalisé
+  LIABILITY  // Dettes / Crédits (distingués des actifs dans le patrimoine)
+}
+
+enum TransactionType {
+  INCOME            // Revenu (salaire, prime, remboursement...)
+  EXPENSE           // Dépense (courses, loyer, loisirs...)
+  INTERNAL_TRANSFER // Virement entre comptes de l'utilisateur (exclu des stats revenus/dépenses)
+}
+
+enum TransactionStatus {
+  PLANNED // Opération future prévue (calendrier financier)
+  PENDING // En cours de traitement bancaire
+  SETTLED // Opération débitée / encaissée (comptabilisée dans le solde réel)
+}
+
+enum BillingCycle {
+  WEEKLY
+  MONTHLY
+  QUARTERLY
+  YEARLY
+}
+
+enum PersonalSubStatus {
+  ACTIVE   // Abonnement actif
+  PAUSED   // En pause
+  CANCELED // Résilié
+}
+
+enum BankConnectionStatus {
+  ACTIVE          // Synchronisation opérationnelle
+  EXPIRED_CONSENT // Consentement DSP2 (90/180j) à renouveler
+  ERROR           // Anomalie de synchronisation bancaire
+  REVOKED         // Accès révoqué par l'utilisateur
+}
+
+enum PlatformPlanTier {
+  FREE
+  PLUS
+  PRO
+}
+
+enum NotificationType {
+  UPCOMING_DEBIT        // Prélèvement à venir
+  UPCOMING_SUBSCRIPTION // Abonnement personnel prochainement débité
+  BUDGET_WARNING        // Seuil d'alerte budget atteint (ex: 80%)
+  BUDGET_EXCEEDED       // Budget mensuel dépassé (100%+)
+  SAVINGS_GOAL_REACHED  // Objectif d'épargne atteint
+  BANK_SYNC_SUCCESS     // Transaction bancaire synchronisée
+  BANK_SYNC_ERROR       // Anomalie de synchronisation bancaire
+}
+
+// ============================================================================
+// 1. UTILISATEUR, PROFIL & MONÉTISATION SAAS (Rubriques 13, 14 & 16)
+// ============================================================================
+
+model User {
+  id                  String   @id @default(cuid())
+  email               String   @unique
+  passwordHash        String
+  name                String?
+  currency            String   @default("EUR")
+  locale              String   @default("fr-FR")
+  theme               String   @default("system") // "light" | "dark" | "system"
+  notifyUpcomingDebit Boolean  @default(true)
+  notifyBudgetAlert   Boolean  @default(true)
+  notifyBankSync      Boolean  @default(true)
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  // Relations (Suppression en cascade stricte pour la conformité RGPD)
+  platformSubscription  PlatformSubscription?
+  bankConnections       BankConnection[]
+  accounts              FinancialAccount[]
+  categories            Category[]
+  transactions          Transaction[]
+  recurringRules        RecurringRule[]
+  budgets               Budget[]
+  personalSubscriptions PersonalSubscription[]
+  savingsGoals          SavingsGoal[]
+  savingsProjections    SavingsProjection[]
+  demoSimulations       DemoSimulation[]
+  notifications         Notification[]
+  auditLogs             AuditLog[]
+}
+
+// Formule commerciale de la plateforme (Séparée des abonnements personnels !)
+model PlatformSubscription {
+  id                   String           @id @default(cuid())
+  userId               String           @unique
+  user                 User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  planTier             PlatformPlanTier @default(FREE)
+  status               String           @default("ACTIVE")
+  externalCustomerId   String?          // Futur ID client Stripe
+  externalSubId        String?          // Futur ID abonnement Stripe
+  currentPeriodEnd     DateTime?
+  createdAt            DateTime         @default(now())
+  updatedAt            DateTime         @updatedAt
+}
+
+// ============================================================================
+// 2. CONNEXIONS OPEN BANKING & COMPTES FINANCIERS (Rubriques 3 & 10)
+// ============================================================================
+
+model BankConnection {
+  id                  String               @id @default(cuid())
+  userId              String
+  user                User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  provider            String               // Ex: "BRIDGE", "POWENS", "SANDBOX"
+  institutionId       String               // Identifiant technique de la banque
+  institutionName     String               // Ex: "Crédit Agricole", "Crédit Mutuel", "BoursoBank", "Revolut"
+  institutionLogoUrl  String?
+  externalConnectionId String?             // Référence de connexion chez l'agrégateur (jamais d'identifiants bancaires stockés !)
+  status              BankConnectionStatus @default(ACTIVE)
+  lastSyncedAt        DateTime?
+  consentExpiresAt    DateTime?            // Date limite DSP2 avant ré-authentification forte
+  errorMessage        String?
+  createdAt           DateTime             @default(now())
+  updatedAt           DateTime             @updatedAt
+
+  accounts FinancialAccount[]
+
+  @@index([userId])
+}
+
+model FinancialAccount {
+  id               String          @id @default(cuid())
+  userId           String
+  user             User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  bankConnectionId String?
+  bankConnection   BankConnection? @relation(fields: [bankConnectionId], references: [id], onDelete: SetNull)
+
+  name             String          // Ex: "Compte Courant BoursoBank", "Mon Livret A"
+  type             AccountType     @default(CHECKING)
+  currency         String          @default("EUR")
+  initialBalanceCents Int          @default(0) // Solde à l'ouverture du suivi (en centimes)
+  balanceCents     Int             @default(0) // Solde actuel calculé (en centimes)
+
+  // Paramètres spécifiques Épargne & Livret A (Rubrique 7)
+  interestRateBps  Int?            // Taux annuel en points de base (ex: 300 = 3,00 %, 350 = 3,50 %)
+  capLimitCents    Int?            // Plafond de versement éventuel (ex: 2295000 pour 22 950 € sur Livret A)
+  accruedInterestCents Int         @default(0) // Intérêts cumulés en cours d'année
+
+  // Paramètres Patrimoine & Affichage (Rubrique 10)
+  includeInNetWorth Boolean        @default(true)
+  color            String          @default("#0f172a")
+  icon             String          @default("Wallet")
+  isArchived       Boolean         @default(false)
+  externalAccountId String?        @unique // ID du compte côté Open Banking pour éviter les doublons
+
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
+
+  transactions          Transaction[]
+  personalSubscriptions PersonalSubscription[]
+  savingsGoals          SavingsGoal[]
+  balanceSnapshots      AccountBalanceSnapshot[]
+
+  @@index([userId, type])
+}
+
+// Historique mensuel/quotidien des soldes pour les graphiques d'évolution du patrimoine
+model AccountBalanceSnapshot {
+  id           String           @id @default(cuid())
+  accountId    String
+  account      FinancialAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  balanceCents Int
+  snapshotDate DateTime
+
+  @@unique([accountId, snapshotDate])
+  @@index([snapshotDate])
+}
+
+// ============================================================================
+// 3. CATÉGORIES, TRANSACTIONS & RÉCURRENCES (Rubriques 4 & 9)
+// ============================================================================
+
+model Category {
+  id        String          @id @default(cuid())
+  userId    String
+  user      User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name      String          // Ex: "Salaire", "Courses", "Restaurants", "Loisirs", "Transports"
+  type      TransactionType // INCOME ou EXPENSE
+  icon      String          @default("Tag")
+  color     String          @default("#64748b")
+  isSystem  Boolean         @default(false)
+  createdAt DateTime        @default(now())
+
+  transactions          Transaction[]
+  budgetItems           BudgetItem[]
+  personalSubscriptions PersonalSubscription[]
+  recurringRules        RecurringRule[]
+
+  @@unique([userId, name, type])
+  @@index([userId])
+}
+
+model Transaction {
+  id          String            @id @default(cuid())
+  userId      String
+  user        User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accountId   String
+  account     FinancialAccount  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  categoryId  String?
+  category    Category?         @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+
+  type        TransactionType
+  status      TransactionStatus @default(SETTLED)
+  amountCents Int               // Toujours positif en centimes (le sens est donné par type ou transferDirection)
+  date        DateTime          // Date de l'opération
+  description String?
+
+  // Gestion des virements internes entre comptes de l'utilisateur (Rubrique 4)
+  // Si type == INTERNAL_TRANSFER, transferPairId relie l'écriture de débit et l'écriture de crédit.
+  // isTransferOut = true sur le compte débité, false sur le compte crédité.
+  transferPairId String?
+  isTransferOut  Boolean?
+
+  // Liens optionnels vers un abonnement personnel ou une règle récurrente
+  personalSubscriptionId String?
+  personalSubscription   PersonalSubscription? @relation(fields: [personalSubscriptionId], references: [id], onDelete: SetNull)
+  recurringRuleId        String?
+  recurringRule          RecurringRule?        @relation(fields: [recurringRuleId], references: [id], onDelete: SetNull)
+
+  // Identifiant unique Open Banking (empêche d'importer 2 fois la même transaction bancaire)
+  externalBankTxId String? @unique
+
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([userId, date])
+  @@index([accountId, date])
+  @@index([userId, type, status, date])
+  @@index([transferPairId])
+}
+
+model RecurringRule {
+  id             String          @id @default(cuid())
+  userId         String
+  user           User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accountId      String
+  categoryId     String?
+  category       Category?       @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  type           TransactionType // INCOME (ex: Salaire) ou EXPENSE (ex: Loyer)
+  title          String
+  amountCents    Int
+  frequency      BillingCycle    @default(MONTHLY)
+  dayOfMonth     Int?            // Ex: le 5 du mois
+  nextOccurrence DateTime
+  isActive       Boolean         @default(true)
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+
+  transactions Transaction[]
+
+  @@index([userId, isActive, nextOccurrence])
+}
+
+// ============================================================================
+// 4. GESTION DES BUDGETS MENSUELS (Rubrique 5)
+// ============================================================================
+
+model Budget {
+  id               String       @id @default(cuid())
+  userId           String
+  user             User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  month            Int          // 1 à 12
+  year             Int          // Ex: 2026
+  globalLimitCents Int?         // Plafond global mensuel facultatif
+  autoRenew        Boolean      @default(true)
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  items BudgetItem[]
+
+  @@unique([userId, month, year])
+}
+
+model BudgetItem {
+  id                String   @id @default(cuid())
+  budgetId          String
+  budget            Budget   @relation(fields: [budgetId], references: [id], onDelete: Cascade)
+  categoryId        String
+  category          Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  limitCents        Int      // Ex: 25000 pour 250,00 € en Courses
+  alertThresholdPct Int      @default(80) // Alerte dès 80 % consommé
+
+  @@unique([budgetId, categoryId])
+}
+
+// ============================================================================
+// 5. ABONNEMENTS PERSONNELS DE L'UTILISATEUR (Rubrique 6)
+// (Netflix, Basic-Fit, Spotify, etc. — Saisie manuelle privilégiée)
+// ============================================================================
+
+model PersonalSubscription {
+  id                 String            @id @default(cuid())
+  userId             String
+  user               User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accountId          String
+  account            FinancialAccount  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  categoryId         String?
+  category           Category?         @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+
+  name               String            // Ex: "Basic-Fit", "Netflix", "Spotify"
+  amountCents        Int               // Prix par échéance en centimes
+  billingCycle       BillingCycle      @default(MONTHLY)
+  nextBillingDate    DateTime          // Date du prochain prélèvement
+  status             PersonalSubStatus @default(ACTIVE)
+  reminderDaysBefore Int               @default(3) // Rappel X jours avant prélèvement
+  notes              String?
+  brandColor         String            @default("#3b82f6")
+
+  createdAt          DateTime          @default(now())
+  updatedAt          DateTime          @updatedAt
+
+  payments Transaction[]
+
+  @@index([userId, status, nextBillingDate])
+}
+
+// ============================================================================
+// 6. OBJECTIFS D'ÉPARGNE & SIMULATEUR FINANCIER (Rubrique 7)
+// ============================================================================
+
+model SavingsGoal {
+  id                String            @id @default(cuid())
+  userId            String
+  user              User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accountId         String?
+  account           FinancialAccount? @relation(fields: [accountId], references: [id], onDelete: SetNull)
+  name              String            // Ex: "Fonds d'urgence", "Apport immobilier"
+  targetAmountCents Int
+  currentAmountCents Int              @default(0)
+  targetDate        DateTime?
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+
+  @@index([userId])
+}
+
+model SavingsProjection {
+  id                      String   @id @default(cuid())
+  userId                  String
+  user                    User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name                    String   // Ex: "Projection Livret A sur 10 ans"
+  isLivretAMode           Boolean  @default(false)
+  initialCapitalCents     Int      // Ex: 350000 (3 500 €)
+  annualRateBps           Int      // Ex: 350 (3,50 %)
+  durationYears           Int      // Ex: 10 ans
+  monthlyContributionCents Int     // Ex: 10000 (100 €/mois)
+  createdAt               DateTime @default(now())
+
+  @@index([userId])
+}
+
+// ============================================================================
+// 7. MODE DÉMO : SIMULATEUR D'ARGENT FICTIF 100 % ISOLÉ (Rubrique 8)
+// Aucune relation avec FinancialAccount ni Transaction réelle !
+// ============================================================================
+
+model DemoSimulation {
+  id                  String          @id @default(cuid())
+  userId              String
+  user                User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name                String          @default("Ma simulation budgétaire")
+  initialBalanceCents Int             @default(100000) // Ex: 1 000,00 € de départ
+  currentBalanceCents Int             @default(100000) // Mis à jour instantanément
+  createdAt           DateTime        @default(now())
+  updatedAt           DateTime        @updatedAt
+
+  operations DemoOperation[]
+
+  @@index([userId])
+}
+
+model DemoOperation {
+  id            String          @id @default(cuid())
+  simulationId  String
+  simulation    DemoSimulation  @relation(fields: [simulationId], references: [id], onDelete: Cascade)
+  type          TransactionType // INCOME (Salaire fictif, ajout) ou EXPENSE (Loyer, Courses, Basic-Fit...)
+  categoryLabel String          // Ex: "Salaire", "Loyer", "Courses", "Loisirs"
+  description   String          // Ex: "Basic-Fit", "Shopping"
+  amountCents   Int             // Montant en centimes
+  operationDate DateTime        @default(now())
+  createdAt     DateTime        @default(now())
+
+  @@index([simulationId, createdAt])
+}
+
+// ============================================================================
+// 8. NOTIFICATIONS & JOURNAL D'AUDIT SÉCURITÉ (Rubriques 12 & 16)
+// ============================================================================
+
+model Notification {
+  id           String           @id @default(cuid())
+  userId       String
+  user         User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type         NotificationType
+  title        String
+  message      String
+  actionUrl    String?
+  isRead       Boolean          @default(false)
+  scheduledFor DateTime         @default(now())
+  createdAt    DateTime         @default(now())
+
+  @@index([userId, isRead, scheduledFor])
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  action     String   // Ex: "ACCOUNT_CREATED", "DATA_EXPORTED", "BANK_CONNECTED"
+  entityType String
+  entityId   String?
+  metadata   Json?
+  ipAddress  String?
+  createdAt  DateTime @default(now())
+
+  @@index([userId, createdAt])
+}

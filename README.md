@@ -30,8 +30,6 @@ For now, accounts and transactions are entered manually. Automatic bank synchron
 ## Technical details
 
 - **Stack:** Next.js 16, React 19, TypeScript, Tailwind CSS, Prisma, PostgreSQL
-- Amounts are stored in cents to avoid rounding errors.
-- Transfers between your own accounts are not counted as income or expenses.
 
 ### Run locally
 

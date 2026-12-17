@@ -30,8 +30,6 @@ Pour l'instant, les comptes et les opérations sont saisis manuellement. La sync
 ## Partie technique
 
 - **Stack :** Next.js 16, React 19, TypeScript, Tailwind CSS, Prisma, PostgreSQL
-- Les montants sont stockés en centimes pour éviter les erreurs d'arrondi.
-- Les virements entre ses propres comptes ne sont pas comptés comme des revenus ou des dépenses.
 
 ### Lancer le projet en local
 

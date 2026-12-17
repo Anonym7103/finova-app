@@ -58,3 +58,7 @@ npm run dev
 ```
 
 The app runs at http://localhost:3000.
+
+## Author
+
+Anonymous
